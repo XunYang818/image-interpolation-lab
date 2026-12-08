@@ -164,7 +164,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=IMAGES / "results",
                         help="output directory (default: images/results in the project)")
     parser.add_argument("--seed", default=20261203, type=int)
-    parser.add_argument("--max-side", default=512, type=int, help="processing resolution cap; 0 keeps original size")
+    parser.add_argument("--max-side", default=0, type=int, help="processing resolution cap (default: original size)")
     parser.add_argument("--rbf-neighbors", default=12, type=int)
     args = parser.parse_args()
     if args.max_side < 0 or args.seed < 0 or args.rbf_neighbors < 1:

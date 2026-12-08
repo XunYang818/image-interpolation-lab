@@ -28,6 +28,16 @@ class InterpolationTests(unittest.TestCase):
         damaged[mask] = 0
         self.assertEqual(int(restore(damaged, mask)["bilinear"][3, 3, 0]), int(a[3, 3, 0]))
 
+    def test_bilinear_searches_past_nearest_rows(self):
+        damaged = np.zeros((9, 70, 3), dtype=np.uint8)
+        mask = np.ones(damaged.shape[:2], dtype=bool)
+        for row, col, value in [(2, 63, 12), (2, 65, 20), (6, 63, 36), (6, 65, 44),
+                                (3, 62, 200), (3, 67, 200), (5, 61, 200), (5, 66, 200)]:
+            mask[row, col] = False
+            damaged[row, col] = value
+        output = restore(damaged, mask)["bilinear"]
+        np.testing.assert_array_equal(output[4, 64], [28, 28, 28])
+
     def test_known_unchanged_and_missing_values_never_consumed(self):
         rng = np.random.default_rng(18)
         a = rng.integers(0, 256, (20, 25, 3), dtype=np.uint8)

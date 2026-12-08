@@ -42,25 +42,86 @@ def bilinear_resize(img, new_h, new_w):
     return out[..., 0] if gray else out
 
 
-def _common_columns(known, top, bottom, x, radius=12):
-    """Find nearest common left and right support of two rows within radius."""
-    w = known.shape[1]
-    left = np.full(x.shape, -1, dtype=np.int32)
-    right = np.full(x.shape, w, dtype=np.int32)
-    for steps in range(radius + 1):
-        trial = (x - steps).clip(0, w - 1)
-        hit = (left == -1) & (x >= steps) & known[top, trial] & known[bottom, trial]
-        left[hit] = trial[hit]
-        trial = (x + steps).clip(0, w - 1)
-        hit = (right == w) & (x + steps < w) & known[top, trial] & known[bottom, trial]
-        right[hit] = trial[hit]
-        if np.all(left >= 0) and np.all(right < w):
-            break
-    return left, right
+def _column_windows(packed, rows, words, shifts):
+    """Read aligned 64-bit windows from adjacent words of the packed mask."""
+    valid_rows = rows.clip(0, len(packed) - 1)
+    windows = (packed[valid_rows, words] >> shifts) | (packed[valid_rows, words + 1] << (64 - shifts))
+    windows[(rows < 0) | (rows >= len(packed))] = 0
+    return windows
+
+
+def _rectangle_bounds(known, queries):
+    """Find an enclosing known-corner rectangle with minimum width plus height."""
+    h, w = known.shape
+    row_radius, column_radius = 8, 31
+    bounds = np.full((len(queries), 4), -1, dtype=np.int32)
+    if h < 3 or w < 3:
+        return bounds
+
+    # Bit 31 of each aligned window is the query column. ANDing two rows
+    # finds their shared known columns on both sides in a single operation.
+    padded_width = ((w + 63) // 64 + 1) * 64
+    padded = np.zeros((h, padded_width), dtype=bool)
+    padded[:, column_radius:column_radius + w] = known
+    packed = np.packbits(padded, axis=1, bitorder="little").view("<u8")
+    side_bits = np.uint64((1 << column_radius) - 1)
+    offsets = np.arange(1, row_radius + 1)[:, None]
+
+    for start in range(0, len(queries), 8192):
+        batch = slice(start, start + 8192)
+        y, x = queries[batch].T
+        words, shifts = np.divmod(x, 64)
+        shifts = shifts.astype(np.uint64)
+        above = _column_windows(packed, y - offsets, words, shifts)
+        below = _column_windows(packed, y + offsets, words, shifts)
+        best = np.full(x.shape, 2 * (row_radius + column_radius) + 1, dtype=np.int32)
+        choices = bounds[batch]
+
+        for span in range(2, 2 * row_radius + 1):
+            # Even the narrowest rectangle with this height has width two.
+            active = np.flatnonzero(best > span + 2)
+            if not active.size:
+                break
+            for up in range(max(1, span - row_radius), min(row_radius, span - 1) + 1):
+                down = span - up
+                common = above[up - 1, active] & below[down - 1, active]
+                left_bits = common & side_bits
+                right_bits = (common >> (column_radius + 1)) & side_bits
+                encloses = (left_bits != 0) & (right_bits != 0)
+                candidates = active[encloses]
+                left_bits, right_bits = left_bits[encloses], right_bits[encloses]
+                # Highest left bit and lowest right bit are closest to x.
+                left_distance = column_radius + 1 - np.frexp(left_bits)[1]
+                right_distance = np.frexp(right_bits & (np.uint64(0) - right_bits))[1]
+                size = span + left_distance + right_distance
+                better = size < best[candidates]
+                chosen = candidates[better]
+                best[chosen] = size[better]
+                choices[chosen, 0] = y[chosen] - up
+                choices[chosen, 1] = y[chosen] + down
+                choices[chosen, 2] = x[chosen] - left_distance[better]
+                choices[chosen, 3] = x[chosen] + right_distance[better]
+    return bounds
 
 
 def _bilinear_missing(image, known, queries, nearest):
     """Bilinear rectangles where available; separable sparse and edge fallbacks."""
+    out = nearest.copy()
+    bounds = _rectangle_bounds(known, queries)
+    rectangle = bounds[:, 0] >= 0
+    rows, columns = queries[rectangle].T
+    up, down, left, right = bounds[rectangle].T
+    top_values = lerp(image[up, left], image[up, right], columns, left, right)
+    bottom_values = lerp(image[down, left], image[down, right], columns, left, right)
+    out[rectangle] = lerp(top_values, bottom_values, rows, up, down)
+    remaining = ~rectangle
+    if remaining.any():
+        out[remaining] = _bilinear_fallback(image, known, queries[remaining], nearest[remaining])
+    return out
+
+
+def _bilinear_fallback(image, known, queries, nearest):
+    """Interpolate on separate row brackets, a single axis, or the nearest pixel."""
     h, w = known.shape
     y, x = queries.T
     x0, x1 = linear_bounds(known)
@@ -81,18 +142,12 @@ def _bilinear_missing(image, known, queries, nearest):
     lo, hi = v0[rows, columns], v1[rows, columns]
     out[ok] = lerp(image[lo, columns], image[hi, columns], rows, lo, hi)
 
-    # Interpolate horizontally on two supporting rows, then vertically.
-    # Prefer common columns (a rectangle); across sparse masks, each row may
-    # have its own two valid endpoints. No input ever comes from a masked pixel.
+    # Interpolate horizontally on each supporting row, then vertically.
     ok = (top >= 0) & (bottom < h)
     rows, columns = y[ok], x[ok]
     up, down = top[ok], bottom[ok]
-    left, right = _common_columns(known, up, down, columns)
-    rectangle = (left >= 0) & (right < w)
-    ul = np.where(rectangle, left, x0[up, columns])
-    ur = np.where(rectangle, right, x1[up, columns])
-    dl = np.where(rectangle, left, x0[down, columns])
-    dr = np.where(rectangle, right, x1[down, columns])
+    ul, ur = x0[up, columns], x1[up, columns]
+    dl, dr = x0[down, columns], x1[down, columns]
     a = lerp(image[up, ul], image[up, ur], columns, ul, ur)
     b = lerp(image[down, dl], image[down, dr], columns, dl, dr)
     out[ok] = lerp(a, b, rows, up, down)
