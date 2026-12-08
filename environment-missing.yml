@@ -1,0 +1,9 @@
+name: dip-lab2-missing
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy=2.4
+  - scipy=1.17
+  - pillow=12.3
+  - matplotlib-base=3.11

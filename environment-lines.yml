@@ -1,0 +1,8 @@
+name: dip-lab2-lines
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy=2.4
+  - scipy=1.17
+  - pillow=12.3
